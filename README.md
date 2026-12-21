@@ -11,6 +11,8 @@ A simple DNS latency exporter for Prometheus/Grafana, designed for homelab DNS c
 - **Per-hop DNS latency:** Measure how fast each DNS server responds to queries.
 - **Chain latency:** Calculate the total time if a query was sent to each server in sequence.
 - **Entrypoint latency:** Measure "real" client latency by probing only the entrypoint (e.g., CoreDNS).
+- **Internet health:** ping RTT, jitter and packet loss to configurable targets (`ping_targets`).
+- **Speed tests:** download/upload throughput, idle latency, jitter and packet loss via the Ookla `speedtest` CLI (`speedtest`).
 - **Prometheus metrics endpoint** for easy Grafana dashboards.
 - **Configurable via YAML**.
 
@@ -71,6 +73,29 @@ queries:
   - name: n8n.local.timmybtech.com
     type: A
 ```
+
+##### Ping and speed test (optional)
+
+Both sections are optional. Add them to `config.yaml`:
+
+```yaml
+ping_targets:
+  - name: cloudflare
+    address: 1.1.1.1
+
+speedtest:
+  enabled: true
+  interval: 3600 # seconds; each run uses a few hundred MB
+```
+
+- Ping uses unprivileged ICMP. On Linux the service user's group must fall inside
+  `net.ipv4.ping_group_range` (`sysctl net.ipv4.ping_group_range`).
+- Speed tests need the [Ookla `speedtest` CLI](https://www.speedtest.net/apps/cli) on `PATH`.
+  Run it once by hand first to confirm it works.
+- Metrics: `internet_ping_{rtt,jitter}_seconds`, `internet_ping_packet_loss_ratio`,
+  `internet_ping_failed_total`, `internet_speedtest_{download,upload}_bits_per_second`,
+  `internet_speedtest_{ping,jitter}_seconds`, `internet_speedtest_packet_loss_ratio`,
+  `internet_speedtest_last_success_timestamp_seconds`, `internet_speedtest_failed_total`.
 
 #### 4. Run the exporter
 
