@@ -13,6 +13,17 @@ entrypoints:
   - name: coredns
     address: 192.168.86.220
 
+ping_targets:
+  - name: cloudflare
+    address: 1.1.1.1
+  - name: google
+    address: 8.8.8.8
+
+# Requires the Ookla `speedtest` CLI on the host; interval is in seconds
+speedtest:
+  enabled: true
+  interval: 3600
+
 queries:
   - name: google.com
     type: A

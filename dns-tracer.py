@@ -1,14 +1,22 @@
+import json
 import logging
 import os
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import dns.resolver
+import icmplib
 import yaml
 from prometheus_client import Counter, Gauge, start_http_server
 
 CONFIG_FILE = os.environ.get("DNS_EXPORTER_CONFIG", "config.yaml")
+PING_COUNT = 5
+PING_INTERVAL_SECONDS = 0.5
+PING_TIMEOUT_SECONDS = 2
+SPEEDTEST_TIMEOUT_SECONDS = 180
+SPEEDTEST_DEFAULT_INTERVAL_SECONDS = 3600
 
 # --- Logging setup ---
 logging.basicConfig(
@@ -51,16 +59,27 @@ def validate_config(config):
                     for f in ["name", "type"]
                     if f not in query
                 )
-    if "entrypoints" in config:
-        for i, entry in enumerate(config["entrypoints"]):
-            if not isinstance(entry, dict):
-                errors.append(f"entrypoints[{i}] must be a mapping/object.")
-            else:
-                errors.extend(
-                    f"entrypoints[{i}] missing field: '{f}'"
-                    for f in ["name", "address"]
-                    if f not in entry
-                )
+    for section in ["entrypoints", "ping_targets"]:
+        if section in config:
+            for i, entry in enumerate(config[section]):
+                if not isinstance(entry, dict):
+                    errors.append(f"{section}[{i}] must be a mapping/object.")
+                else:
+                    errors.extend(
+                        f"{section}[{i}] missing field: '{f}'"
+                        for f in ["name", "address"]
+                        if f not in entry
+                    )
+    if "speedtest" in config:
+        speedtest = config["speedtest"]
+        if not isinstance(speedtest, dict):
+            errors.append("speedtest must be a mapping/object.")
+        else:
+            if not isinstance(speedtest.get("enabled", False), bool):
+                errors.append("speedtest.enabled must be true or false.")
+            interval = speedtest.get("interval", SPEEDTEST_DEFAULT_INTERVAL_SECONDS)
+            if isinstance(interval, bool) or not isinstance(interval, int) or interval <= 0:
+                errors.append("speedtest.interval must be a positive integer (seconds).")
 
     if errors:
         for err in errors:
@@ -97,6 +116,29 @@ def probe_dns(server_addr, query, qtype):
         return None, True  # True = failed
 
 
+def probe_ping(address: str) -> icmplib.Host:
+    """Send PING_COUNT unprivileged ICMP echo requests; raises icmplib.ICMPLibError on failure"""
+    return icmplib.ping(
+        address,
+        count=PING_COUNT,
+        interval=PING_INTERVAL_SECONDS,
+        timeout=PING_TIMEOUT_SECONDS,
+        privileged=False,
+    )
+
+
+def run_speedtest() -> dict:
+    """Run the Ookla speedtest CLI once and return its parsed JSON result"""
+    completed = subprocess.run(
+        ["speedtest", "--accept-license", "--accept-gdpr", "--format=json"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=SPEEDTEST_TIMEOUT_SECONDS,
+    )
+    return json.loads(completed.stdout)
+
+
 class DNSTraceExporter:
     def __init__(self, config):
         self.config = config
@@ -127,6 +169,54 @@ class DNSTraceExporter:
                 "Total failed DNS probes per Entrypoint",
                 ["query_name", "query_type", "entrypoint"],
             ),
+            "ping_rtt": Gauge(
+                "internet_ping_rtt_seconds",
+                "Average ICMP round-trip time to target",
+                ["target"],
+            ),
+            "ping_jitter": Gauge(
+                "internet_ping_jitter_seconds",
+                "ICMP round-trip time jitter to target",
+                ["target"],
+            ),
+            "ping_packet_loss": Gauge(
+                "internet_ping_packet_loss_ratio",
+                "Fraction of ICMP packets lost to target (0 to 1)",
+                ["target"],
+            ),
+            "ping_failed_total": Counter(
+                "internet_ping_failed_total",
+                "Total ping attempts that errored (DNS failure, no socket permission, etc.)",
+                ["target"],
+            ),
+            "speedtest_download": Gauge(
+                "internet_speedtest_download_bits_per_second",
+                "Speedtest download throughput",
+            ),
+            "speedtest_upload": Gauge(
+                "internet_speedtest_upload_bits_per_second",
+                "Speedtest upload throughput",
+            ),
+            "speedtest_ping": Gauge(
+                "internet_speedtest_ping_seconds",
+                "Speedtest idle latency",
+            ),
+            "speedtest_jitter": Gauge(
+                "internet_speedtest_jitter_seconds",
+                "Speedtest idle jitter",
+            ),
+            "speedtest_packet_loss": Gauge(
+                "internet_speedtest_packet_loss_ratio",
+                "Speedtest packet loss as a fraction (0 to 1), when the server reports it",
+            ),
+            "speedtest_last_success": Gauge(
+                "internet_speedtest_last_success_timestamp_seconds",
+                "Unix time of the last successful speedtest",
+            ),
+            "speedtest_failed_total": Counter(
+                "internet_speedtest_failed_total",
+                "Total failed speedtest runs",
+            ),
         }
         max_threads = max(4, len(self.queries) * len(self.servers))
         self.executor = ThreadPoolExecutor(max_workers=max_threads)
@@ -137,6 +227,12 @@ class DNSTraceExporter:
         self.servers = self.config["servers"]
         self.queries = self.config["queries"]
         self.entrypoints = self.config.get("entrypoints", [])
+        self.ping_targets = self.config.get("ping_targets", [])
+        speedtest_config = self.config.get("speedtest", {})
+        self.speedtest_enabled = speedtest_config.get("enabled", False)
+        self.speedtest_interval = speedtest_config.get(
+            "interval", SPEEDTEST_DEFAULT_INTERVAL_SECONDS
+        )
 
     def probe_chain(self, query):
         # Probe all hops for a single query, in parallel
@@ -192,6 +288,60 @@ class DNSTraceExporter:
                     f"Entrypoint probe failure counted: {query['name']} ({query['type']}) via {entry['name']}"
                 )
 
+    def probe_ping_targets(self) -> None:
+        """Ping every configured target and record RTT, jitter and packet loss"""
+        for target in self.ping_targets:
+            try:
+                host = probe_ping(target["address"])
+            except icmplib.ICMPLibError as e:
+                logger.warning(f"Ping failed: {target['name']} ({target['address']}): {e}")
+                self.metrics["ping_failed_total"].labels(target=target["name"]).inc()
+                continue
+            self.metrics["ping_packet_loss"].labels(target=target["name"]).set(host.packet_loss)
+            if host.is_alive:
+                self.metrics["ping_rtt"].labels(target=target["name"]).set(host.avg_rtt / 1000)
+                self.metrics["ping_jitter"].labels(target=target["name"]).set(host.jitter / 1000)
+            logger.info(
+                f"Ping: {target['name']}: rtt {host.avg_rtt:.1f}ms "
+                f"jitter {host.jitter:.1f}ms loss {host.packet_loss:.0%}"
+            )
+
+    def record_speedtest(self, result: dict) -> None:
+        """Set speedtest gauges from Ookla CLI JSON (bandwidth is bytes/s, latency in ms)"""
+        self.metrics["speedtest_download"].set(result["download"]["bandwidth"] * 8)
+        self.metrics["speedtest_upload"].set(result["upload"]["bandwidth"] * 8)
+        self.metrics["speedtest_ping"].set(result["ping"]["latency"] / 1000)
+        self.metrics["speedtest_jitter"].set(result["ping"]["jitter"] / 1000)
+        # Ookla omits packetLoss when the server does not support the measurement
+        if "packetLoss" in result:
+            self.metrics["speedtest_packet_loss"].set(result["packetLoss"] / 100)
+        self.metrics["speedtest_last_success"].set_to_current_time()
+
+    def speedtest_loop(self) -> None:
+        """Run a speedtest every speedtest_interval seconds, counting failures"""
+        while True:
+            try:
+                result = run_speedtest()
+                self.record_speedtest(result)
+                logger.info(
+                    f"Speedtest: down {result['download']['bandwidth'] * 8 / 1e6:.1f} Mbit/s "
+                    f"up {result['upload']['bandwidth'] * 8 / 1e6:.1f} Mbit/s "
+                    f"ping {result['ping']['latency']:.1f}ms"
+                )
+            except (
+                OSError,
+                subprocess.SubprocessError,
+                json.JSONDecodeError,
+                KeyError,
+                TypeError,
+            ) as e:
+                stderr = getattr(e, "stderr", None)
+                logger.error(
+                    f"Speedtest failed: {e}" + (f" | stderr: {stderr.strip()}" if stderr else "")
+                )
+                self.metrics["speedtest_failed_total"].inc()
+            time.sleep(self.speedtest_interval)
+
     def run_probe(self):
         logger.info("Starting probe round.")
         futures = []
@@ -200,6 +350,7 @@ class DNSTraceExporter:
             fut = self.executor.submit(self.probe_chain, query)
             futures.append(fut)
             self.probe_entrypoints(query)
+        self.probe_ping_targets()
         # Wait for all query chains to finish
         for _ in as_completed(futures):
             pass
@@ -219,6 +370,8 @@ def main():
     exporter = DNSTraceExporter(config)
     start_http_server(exporter.listen_port)
     logger.info(f"Exporter running, metrics at :{exporter.listen_port}/metrics")
+    if exporter.speedtest_enabled:
+        threading.Thread(target=exporter.speedtest_loop, daemon=True).start()
     t = threading.Thread(target=exporter.loop)
     t.start()
     t.join()
