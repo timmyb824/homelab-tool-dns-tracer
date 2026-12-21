@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import subprocess
 import threading
@@ -70,6 +71,19 @@ def validate_config(config):
                         for f in ["name", "address"]
                         if f not in entry
                     )
+    if isinstance(config.get("ping_targets"), list):
+        targets = [t for t in config["ping_targets"] if isinstance(t, dict)]
+        errors.extend(
+            f"ping_targets {field} must be a string, got {target[field]!r}"
+            for target in targets
+            for field in ["name", "address"]
+            if field in target and not isinstance(target[field], str)
+        )
+        names = [t["name"] for t in targets if isinstance(t.get("name"), str)]
+        errors.extend(
+            f"ping_targets name must be unique, duplicated: '{n}'"
+            for n in sorted({n for n in names if names.count(n) > 1})
+        )
     if "speedtest" in config:
         speedtest = config["speedtest"]
         if not isinstance(speedtest, dict):
@@ -288,37 +302,50 @@ class DNSTraceExporter:
                     f"Entrypoint probe failure counted: {query['name']} ({query['type']}) via {entry['name']}"
                 )
 
-    def probe_ping_targets(self) -> None:
-        """Ping every configured target and record RTT, jitter and packet loss"""
-        for target in self.ping_targets:
-            try:
-                host = probe_ping(target["address"])
-            except icmplib.ICMPLibError as e:
-                logger.warning(f"Ping failed: {target['name']} ({target['address']}): {e}")
-                self.metrics["ping_failed_total"].labels(target=target["name"]).inc()
-                continue
-            self.metrics["ping_packet_loss"].labels(target=target["name"]).set(host.packet_loss)
-            if host.is_alive:
-                self.metrics["ping_rtt"].labels(target=target["name"]).set(host.avg_rtt / 1000)
-                self.metrics["ping_jitter"].labels(target=target["name"]).set(host.jitter / 1000)
-            logger.info(
-                f"Ping: {target['name']}: rtt {host.avg_rtt:.1f}ms "
-                f"jitter {host.jitter:.1f}ms loss {host.packet_loss:.0%}"
-            )
+    def probe_ping_target(self, target: dict) -> None:
+        """Ping one target and record RTT, jitter and packet loss (NaN when unavailable)"""
+        name = target["name"]
+        rtt = self.metrics["ping_rtt"].labels(target=name)
+        jitter = self.metrics["ping_jitter"].labels(target=name)
+        packet_loss = self.metrics["ping_packet_loss"].labels(target=name)
+        try:
+            host = probe_ping(target["address"])
+        except icmplib.ICMPLibError as e:
+            logger.warning(f"Ping failed: {name} ({target['address']}): {e}")
+            self.metrics["ping_failed_total"].labels(target=name).inc()
+            # NaN so a failed probe never leaves the previous reading looking current
+            rtt.set(math.nan)
+            jitter.set(math.nan)
+            packet_loss.set(math.nan)
+            return
+        packet_loss.set(host.packet_loss)
+        rtt.set(host.avg_rtt / 1000 if host.is_alive else math.nan)
+        jitter.set(host.jitter / 1000 if host.is_alive else math.nan)
+        logger.info(
+            f"Ping: {name}: rtt {host.avg_rtt:.1f}ms "
+            f"jitter {host.jitter:.1f}ms loss {host.packet_loss:.0%}"
+        )
 
     def record_speedtest(self, result: dict) -> None:
         """Set speedtest gauges from Ookla CLI JSON (bandwidth is bytes/s, latency in ms)"""
-        self.metrics["speedtest_download"].set(result["download"]["bandwidth"] * 8)
-        self.metrics["speedtest_upload"].set(result["upload"]["bandwidth"] * 8)
-        self.metrics["speedtest_ping"].set(result["ping"]["latency"] / 1000)
-        self.metrics["speedtest_jitter"].set(result["ping"]["jitter"] / 1000)
-        # Ookla omits packetLoss when the server does not support the measurement
-        if "packetLoss" in result:
-            self.metrics["speedtest_packet_loss"].set(result["packetLoss"] / 100)
+        # Read every field before touching a gauge so a malformed result cannot leave mixed readings
+        download = result["download"]["bandwidth"] * 8
+        upload = result["upload"]["bandwidth"] * 8
+        ping = result["ping"]["latency"] / 1000
+        jitter = result["ping"]["jitter"] / 1000
+        # Ookla omits packetLoss (or returns null) when the server cannot measure it
+        packet_loss = result.get("packetLoss")
+        packet_loss_ratio = math.nan if packet_loss is None else packet_loss / 100
+        self.metrics["speedtest_download"].set(download)
+        self.metrics["speedtest_upload"].set(upload)
+        self.metrics["speedtest_ping"].set(ping)
+        self.metrics["speedtest_jitter"].set(jitter)
+        self.metrics["speedtest_packet_loss"].set(packet_loss_ratio)
         self.metrics["speedtest_last_success"].set_to_current_time()
 
     def speedtest_loop(self) -> None:
         """Run a speedtest every speedtest_interval seconds, counting failures"""
+        next_run = time.monotonic()
         while True:
             try:
                 result = run_speedtest()
@@ -340,7 +367,9 @@ class DNSTraceExporter:
                     f"Speedtest failed: {e}" + (f" | stderr: {stderr.strip()}" if stderr else "")
                 )
                 self.metrics["speedtest_failed_total"].inc()
-            time.sleep(self.speedtest_interval)
+            # Schedule from the start time so test duration does not stretch the interval
+            next_run += self.speedtest_interval
+            time.sleep(max(0.0, next_run - time.monotonic()))
 
     def run_probe(self):
         logger.info("Starting probe round.")
@@ -350,10 +379,13 @@ class DNSTraceExporter:
             fut = self.executor.submit(self.probe_chain, query)
             futures.append(fut)
             self.probe_entrypoints(query)
-        self.probe_ping_targets()
-        # Wait for all query chains to finish
-        for _ in as_completed(futures):
-            pass
+        # Pings run alongside the DNS chains so they do not lengthen the round
+        futures.extend(
+            self.executor.submit(self.probe_ping_target, target) for target in self.ping_targets
+        )
+        # Wait for all chains and pings; result() re-raises anything unexpected
+        for fut in as_completed(futures):
+            fut.result()
         logger.info("Probe round complete.")
 
     def loop(self):

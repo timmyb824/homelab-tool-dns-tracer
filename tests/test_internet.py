@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import math
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -65,6 +66,14 @@ def test_validate_accepts_config_without_new_sections():
     [
         {"ping_targets": [{"name": "x"}]},
         {"ping_targets": ["1.1.1.1"]},
+        {"ping_targets": [{"name": 1234, "address": "1.1.1.1"}]},
+        {"ping_targets": [{"name": "x", "address": 1}]},
+        {
+            "ping_targets": [
+                {"name": "x", "address": "1.1.1.1"},
+                {"name": "x", "address": "8.8.8.8"},
+            ]
+        },
         {"speedtest": "yes"},
         {"speedtest": {"enabled": "yes"}},
         {"speedtest": {"interval": 0}},
@@ -86,10 +95,22 @@ def test_record_speedtest_converts_units(exporter):
     assert gauge(exporter, "speedtest_last_success") > 0
 
 
-def test_record_speedtest_without_packet_loss(exporter):
-    result = {k: v for k, v in OOKLA_RESULT.items() if k != "packetLoss"}
+@pytest.mark.parametrize("without_loss", [{}, {"packetLoss": None}])
+def test_record_speedtest_missing_packet_loss_clears_old_value(exporter, without_loss):
+    exporter.record_speedtest(OOKLA_RESULT)
+    result = {k: v for k, v in OOKLA_RESULT.items() if k != "packetLoss"} | without_loss
     exporter.record_speedtest(result)
-    assert gauge(exporter, "speedtest_packet_loss") == 0
+    assert math.isnan(gauge(exporter, "speedtest_packet_loss"))
+    assert gauge(exporter, "speedtest_download") == 100_000_000
+
+
+def test_record_speedtest_malformed_result_changes_no_gauge(exporter):
+    exporter.record_speedtest(OOKLA_RESULT)
+    broken = {**OOKLA_RESULT, "ping": {"latency": 1.0}}  # jitter missing
+    broken["download"] = {"bandwidth": 1}
+    with pytest.raises(KeyError):
+        exporter.record_speedtest(broken)
+    assert gauge(exporter, "speedtest_download") == 100_000_000
 
 
 def test_run_speedtest_parses_cli_json(monkeypatch):
@@ -117,27 +138,63 @@ def test_speedtest_failure_is_counted_not_swallowed(exporter, monkeypatch):
     assert gauge(exporter, "speedtest_download") == 0
 
 
+CF_TARGET = {"name": "cf", "address": "1.1.1.1"}
+
+
 def test_ping_records_seconds_and_loss(exporter, monkeypatch):
     host = SimpleNamespace(avg_rtt=20.0, jitter=2.0, packet_loss=0.2, is_alive=True)
     monkeypatch.setattr(dns_tracer, "probe_ping", lambda address: host)
-    exporter.probe_ping_targets()
+    exporter.probe_ping_target(CF_TARGET)
     assert gauge(exporter, "ping_rtt", target="cf") == pytest.approx(0.02)
     assert gauge(exporter, "ping_jitter", target="cf") == pytest.approx(0.002)
-    assert gauge(exporter, "ping_packet_loss", target="cf") == 0.2
+    assert gauge(exporter, "ping_packet_loss", target="cf") == pytest.approx(0.2)
 
 
-def test_ping_total_loss_sets_loss_only(exporter, monkeypatch):
-    host = SimpleNamespace(avg_rtt=0.0, jitter=0.0, packet_loss=1.0, is_alive=False)
-    monkeypatch.setattr(dns_tracer, "probe_ping", lambda address: host)
-    exporter.probe_ping_targets()
+def test_ping_total_loss_clears_old_rtt(exporter, monkeypatch):
+    alive = SimpleNamespace(avg_rtt=20.0, jitter=2.0, packet_loss=0.0, is_alive=True)
+    dead = SimpleNamespace(avg_rtt=0.0, jitter=0.0, packet_loss=1.0, is_alive=False)
+    monkeypatch.setattr(dns_tracer, "probe_ping", lambda address: alive)
+    exporter.probe_ping_target(CF_TARGET)
+    monkeypatch.setattr(dns_tracer, "probe_ping", lambda address: dead)
+    exporter.probe_ping_target(CF_TARGET)
     assert gauge(exporter, "ping_packet_loss", target="cf") == 1.0
-    assert gauge(exporter, "ping_rtt", target="cf") == 0
+    assert math.isnan(gauge(exporter, "ping_rtt", target="cf"))
+    assert math.isnan(gauge(exporter, "ping_jitter", target="cf"))
 
 
-def test_ping_error_is_counted(exporter, monkeypatch):
+def test_ping_error_is_counted_and_clears_old_readings(exporter, monkeypatch):
+    alive = SimpleNamespace(avg_rtt=20.0, jitter=2.0, packet_loss=0.0, is_alive=True)
+    monkeypatch.setattr(dns_tracer, "probe_ping", lambda address: alive)
+    exporter.probe_ping_target(CF_TARGET)
+
     def boom(address):
         raise icmplib.NameLookupError(address)
 
     monkeypatch.setattr(dns_tracer, "probe_ping", boom)
-    exporter.probe_ping_targets()
+    exporter.probe_ping_target(CF_TARGET)
     assert gauge(exporter, "ping_failed_total", target="cf") == 1
+    for key in ("ping_rtt", "ping_jitter", "ping_packet_loss"):
+        assert math.isnan(gauge(exporter, key, target="cf"))
+
+
+def test_speedtest_runs_are_scheduled_from_start_time(exporter, monkeypatch):
+    clock = {"now": 1000.0}
+    sleeps = []
+
+    def fake_run_speedtest():
+        clock["now"] += 40  # the test itself takes 40s
+        return OOKLA_RESULT
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            raise StopLoop
+        clock["now"] += seconds
+
+    monkeypatch.setattr(dns_tracer, "run_speedtest", fake_run_speedtest)
+    monkeypatch.setattr(dns_tracer.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(dns_tracer.time, "sleep", fake_sleep)
+    exporter.speedtest_interval = 3600
+    with pytest.raises(StopLoop):
+        exporter.speedtest_loop()
+    assert sleeps == [3560, 3560]
